@@ -254,10 +254,12 @@ The result lands in `bastion-backend/build/dist/AutoOps-Bastion/`. `-Zip` also p
 
 ## Docker deployment
 
-The repository also ships a **Linux container** image (`Dockerfile` plus `docker-compose.yml`): the web UI
-is compiled inside the image with Node 22 (`node:22-bookworm-slim`), and the runtime is
-`python:3.13-slim-bookworm` with the built `dist/` copied in. It runs on Docker Desktop (WSL2 backend),
-Linux servers and NAS boxes, and the host needs neither Python nor Node.js. Check the engine first:
+The repository ships two container images — this **Linux container** (`Dockerfile` plus
+`docker-compose.yml`) and a **Windows container** (`Dockerfile.windows`, next section) that keeps the
+Windows-only features. In the Linux image the web UI is compiled inside the image with Node 22
+(`node:22-bookworm-slim`), and the runtime is `python:3.13-slim-bookworm` with the built `dist/` copied in.
+It runs on Docker Desktop (WSL2 backend), Linux servers and NAS boxes, and the host needs neither Python nor
+Node.js. Check the engine first:
 
 ```bash
 docker info --format '{{.OSType}}'      # should print: linux
@@ -308,8 +310,12 @@ docker run -d --name autoops-win --isolation=process -p 5000:5000 -p 2222:2222 -
 docker compose -f docker-compose.windows.yml up -d --build
 ```
 
-The first pull is roughly 10 GB of base images; `--build-arg BASE_TAG=ltsc2022` is the fallback when
-`ltsc2025` does not match the host. Data in `C:\data`, first login `admin`/`admin123`, full chapter:
+The build pulls one base image (`windows/servercore:ltsc2025`, about 5.6 GB) and fetches Node and Python from
+nodejs.org and python.org, so no Docker Hub image is needed; the finished image is about 6 GB.
+`--build-arg BASE_TAG=ltsc2022` is the fallback when `ltsc2025` does not match the host. Verified on
+Windows 11 25H2 with `--isolation=process`: `healthy` 25 seconds after `docker run`, login
+`admin`/`admin123`, the SSH gateway, module installs and the RDP gateway on 4489 all work. Data lives in
+`C:\data`; the full chapter is
 [manual.en.md · Deploy with Docker (Windows containers)](manual.en.md#deploy-with-docker-windows-containers).
 
 ## Usage

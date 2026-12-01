@@ -139,7 +139,7 @@ npm run dev            # 开发模式 http://localhost:8000，/api 与 /socket.i
 
 ### Docker 部署（Linux 容器）
 
-仓库自带 Linux 容器镜像（`Dockerfile` + `docker-compose.yml`），在 Docker Desktop（WSL2 后端）、Linux 服务器、群晖等 NAS 上都能跑。构建时前端在镜像内用 Node 22 编译，本机不需要装 Python 或 Node。
+仓库自带两个变体：`Dockerfile` + `docker-compose.yml` 是 Linux 镜像，Docker Desktop（WSL2 后端）、Linux 服务器、群晖等 NAS 都能跑；`Dockerfile.windows` + `docker-compose.windows.yml` 是 Windows 镜像，保留 WinRM、ComputerUse 和 RDP 网关。两者的前端都在镜像内用 Node 22 编译，本机不需要装 Python 或 Node。
 
 ```powershell
 docker info --format '{{.OSType}}'          # 应为 linux；返回 windows 就先切回 Linux 容器模式
@@ -174,18 +174,17 @@ docker run -d --name autoops `
 
 ### Docker 部署（Windows 容器，完整功能）
 
-需要 WinRM 资产、ComputerUse 主机代理或 Rust RDP 网关时用这个变体（`Dockerfile.windows` + `docker-compose.windows.yml`），Windows 专属能力全部保留。前提：宿主已启用 **Windows 容器**（`docker info --format '{{.OSType}}'` 返回 `windows`），Windows 11 客户端**必须用 process 隔离**（默认 Hyper-V 会报 `hcs::CreateComputeSystem ...: Invalid Signature.`）；基础镜像合计约 **10GB**，要能稳定下载。
+需要 WinRM 资产、ComputerUse 主机代理或 Rust RDP 网关时用这个变体（`Dockerfile.windows` + `docker-compose.windows.yml`），Windows 专属能力全部保留。前提：宿主已启用 **Windows 容器**（`docker info --format '{{.OSType}}'` 返回 `windows`），Windows 11 客户端**必须用 process 隔离**（默认 Hyper-V 会报 `hcs::CreateComputeSystem ...: Invalid Signature.`）；首次只拉一个约 **5.6GB** 的 `windows/servercore`，构建完成后镜像约 **6GB**，网络要稳。
 
 ```powershell
 docker build --isolation=process -f Dockerfile.windows -t autoops-bastion:windows . `
-  --build-arg BASE_REGISTRY=mcr.m.daocloud.io `
-  --build-arg PYTHON_REPOSITORY=docker.m.daocloud.io/library/python
+  --build-arg BASE_REGISTRY=mcr.m.daocloud.io
 docker run -d --name autoops-win --isolation=process `
   -p 5000:5000 -p 2222:2222 -p 4489:4489 `
   -v autoops-data:C:\data autoops-bastion:windows
 ```
 
-也可以 `docker compose -f docker-compose.windows.yml up -d --build`；宿主 build 旧时把 `BASE_TAG` 改成 `ltsc2022` 重建。完整说明与排障见 [docs/使用手册.md](docs/使用手册.md#用-docker-部署windows-容器) 的「用 Docker 部署（Windows 容器）」一章。
+也可以 `docker compose -f docker-compose.windows.yml up -d --build`；宿主 build 旧时把 `BASE_TAG` 改成 `ltsc2022` 重建。Windows 11 25H2 + Docker Desktop 4.99 实测：启动 25 秒即 `Up (healthy)`，Web UI、SSH 网关、模块安装与 RDP 网关 4489 均正常。完整说明与排障见 [docs/使用手册.md](docs/使用手册.md#用-docker-部署windows-容器) 的「用 Docker 部署（Windows 容器）」一章。
 
 ### 编译 RDP 网关并打包成扩展模块
 

@@ -559,15 +559,22 @@ docker compose build --pull && docker compose up -d
 
 # Deploy with Docker (Windows containers)
 
-`Dockerfile.windows` and `docker-compose.windows.yml` run the same AutoOps in a **Windows container**
-(`python:3.13-windowsservercore-ltsc2025`, with the web UI built against `windows/servercore`). Choose this
-variant when you need the Windows-only features: WinRM assets, the ComputerUse host agent and the RDP
-gateway executable. SSH assets, policies, the audit trails, session replay and the web UI behave exactly as
-they do in the Linux image; the cost is a much larger image and a slower build.
+`Dockerfile.windows` and `docker-compose.windows.yml` run the same AutoOps in a **Windows container**. The
+image is built from a single Windows base image, `windows/servercore:ltsc2025`: a `frontend` stage downloads
+the Node 22 zip and compiles the web UI there, and the runtime stage of the same base installs Python 3.13.9
+from the official python.org installer together with `bastion-backend/requirements.txt`. Only the Windows
+base image comes from a registry; Node and Python come from nodejs.org and python.org, so Docker Hub is not
+required.
 
-> **Status:** this Windows container path is still being verified on real hardware. The base images are
-> roughly 10 GB, so a complete build-and-run had not been finished when this chapter was written. Treat it
-> as the intended procedure and report anything that does not match.
+Choose this variant when you need the Windows-only features: WinRM assets, the ComputerUse host agent and
+the RDP gateway executable. SSH assets, policies, the audit trails, session replay and the web UI behave
+exactly as they do in the Linux image; the cost is a larger image and a slower build.
+
+Verified on Windows 11 25H2 with Docker Desktop 4.99 and process isolation: `docker run --isolation=process
+-p 5000:5000 -p 2222:2222 -p 4489:4489 -v <volume>:C:\data` reports `healthy` after **25 seconds**;
+`/api/health` answers `200`, `admin`/`admin123` signs in, the SSH gateway answers `SSH-2.0-BastionGW_1.0` on
+2222, extension-module installs succeed (`rdp-gateway-1.2.2` included) and the RDP gateway module serves port
+4489.
 
 ## Prerequisites
 
@@ -584,9 +591,11 @@ they do in the Linux image; the cost is a much larger image and a slower build.
   `--isolation=process`, and `docker-compose.windows.yml` sets `isolation: process`.
 - **Base tag versus host build.** The image is built on `ltsc2025`; it runs on a host of the same or a
   newer build. An older host needs `--build-arg BASE_TAG=ltsc2022`.
-- **Disk and network.** The Windows base images add up to roughly **10 GB** on the first pull.
-- No Python and no Node.js on the host: Python comes from the base image, Node 22 is downloaded inside the
-  build stage.
+- **Disk and network.** One base image is pulled, `windows/servercore:ltsc2025`, about **5.6 GB**; the
+  finished image is about **6 GB**. Node and Python are downloaded from nodejs.org and python.org during the
+  build, so Docker Hub is not required. The pull needs a stable connection: on a thin link it is slow
+  (measured on the test host, about 30 KB/s direct against about 9 MB/s through a proxy).
+- No Python and no Node.js on the host: both live inside the image.
 
 Smoke-test the engine before starting the long build:
 
@@ -603,7 +612,7 @@ docker run --rm --isolation=process mcr.m.daocloud.io/windows/nanoserver:ltsc202
 | Rust RDP gateway module (`bastion-rdp-gateway.exe`) | Not available; port 4489 idle | Runs; port 4489 serves RDP |
 | SSH assets, web terminal over SSH, SFTP, policies, the four audit trails, session replay | Work | Work |
 | Web UI, module UI and JS pages, AI assistant | Work | Work |
-| Base-image footprint | Debian slim (`python:3.13-slim-bookworm`) | Windows base images, roughly 10 GB on the first pull |
+| Image size | Debian slim (`python:3.13-slim-bookworm`) | one `windows/servercore` pull (~5.6 GB), ~6 GB finished image; Node and Python from nodejs.org / python.org, no Docker Hub image |
 
 ## Build the image
 
@@ -622,20 +631,22 @@ docker build --isolation=process -f Dockerfile.windows -t autoops-bastion:window
   --build-arg BASE_TAG=ltsc2022
 ```
 
-The build has two stages:
+The build has two stages on the same base image — Python is installed from the official python.org
+installer rather than a separate Python base image, which keeps the result roughly 4 GB smaller and avoids a
+Docker Hub pull:
 
 | Stage | Base | What it does |
 | --- | --- | --- |
-| `frontend` | `${BASE_REGISTRY}/windows/servercore:${BASE_TAG}` | downloads the Node 22 zip (`NODE_VERSION=22.20.0`, Node ships no Windows container image any more), runs `npm ci` and `npm run build` |
-| `runtime` | `${PYTHON_REPOSITORY}:3.13-windowsservercore-${BASE_TAG}` | installs `bastion-backend/requirements.txt`, copies the backend, the built `dist/` and `docker/`, creates `C:\data\instance` |
+| `frontend` | `${BASE_REGISTRY}/windows/servercore:${BASE_TAG}` | downloads the Node 22 zip (`NODE_VERSION=22.20.0`, Node ships no Windows container image any more) and builds the web UI with `npm ci` and `npm run build` |
+| `runtime` | the same `${BASE_REGISTRY}/windows/servercore:${BASE_TAG}` | installs Python 3.13.9 from the python.org installer (`PYTHON_VERSION`), installs `bastion-backend/requirements.txt`, copies the backend, the built `dist/` and `docker/`, creates `C:\data\instance` |
 
 Build arguments:
 
 | Argument | Default | Use it to |
 | --- | --- | --- |
 | `BASE_TAG` | `ltsc2025` | match an older host build (`ltsc2022`) |
-| `BASE_REGISTRY` | `mcr.microsoft.com` | pull the Windows base images from a mirror |
-| `PYTHON_REPOSITORY` | `python` | pull the Python base image from a mirror |
+| `BASE_REGISTRY` | `mcr.microsoft.com` | pull the Windows base image from a mirror |
+| `PYTHON_VERSION` | `3.13.9` | install another Python 3.13.x release |
 | `NODE_VERSION` | `22.20.0` | pin another Node 22 release for the UI build |
 
 ## Run the container
@@ -757,7 +768,8 @@ curl.exe -fsS http://localhost:5000/api/health
   30 s with a 10 s timeout, a **90 s** start-up grace period and 3 retries. The longer grace period covers
   the slower first start of the Windows image.
 - `starting` on a fresh volume is normal: the first start creates the database, the tables and the three
-  keys. `healthy` means the API answered `200`.
+  keys. `healthy` means the API answered `200`. On the verified host the container went from `docker run` to
+  `healthy` in about **25 seconds**.
 
 ## Using the RDP gateway module
 
@@ -775,13 +787,16 @@ image cannot run.
 If port 4489 is reachable but no RDP server answers, check that the module is installed and enabled — the
 port is published by the container whether or not the module is running.
 
+This was verified on the Windows 11 25H2 test host: the installed `rdp-gateway-1.2.2` module starts
+`bastion-rdp-gateway.exe` inside the container and port 4489 is reachable from the host.
+
 ## Upgrade
 
 ```powershell
 docker compose -f docker-compose.windows.yml build --pull && docker compose -f docker-compose.windows.yml up -d
 ```
 
-- `build --pull` refetches the Windows base images and rebuilds; `up -d` recreates the container on the new
+- `build --pull` refetches the Windows base image and rebuilds; `up -d` recreates the container on the new
   image.
 - The `autoops-data` volume is not touched. Back it up before a major upgrade ([Data and
   backup](#data-and-backup)).
@@ -795,11 +810,12 @@ docker compose -f docker-compose.windows.yml build --pull && docker compose -f d
 | Symptom | Cause and fix |
 | --- | --- |
 | `hcs::CreateComputeSystem ...: Invalid Signature.` | The default Hyper-V isolation on a Windows 11 client host. Add `--isolation=process` to `docker build` and `docker run`; compose needs `isolation: process` (it is already set in `docker-compose.windows.yml`). |
-| The first pull crawls or times out on `mcr.microsoft.com` | Mirror the base images: `--build-arg BASE_REGISTRY=mcr.m.daocloud.io`, and `--build-arg PYTHON_REPOSITORY=<mirror>/python` if the Python image is affected too. |
+| The first pull crawls or times out on `mcr.microsoft.com` | Mirror the base image: `--build-arg BASE_REGISTRY=mcr.m.daocloud.io`. Node and Python come from nodejs.org and python.org, so they are unaffected; if those hosts are slow as well, fix the proxy/network. |
 | The container fails to start with a version-mismatch error | The base image tag is newer than the host build. Rebuild with `--build-arg BASE_TAG=ltsc2022` and run that image; `docker version` shows the host build. |
 | `docker run` reports that port 5000 (or 2222, 4489) is already allocated | Publish another host port, `-p 5001:5000`, and open `http://localhost:5001`; the container port does not change. |
 | `docker info --format '{{.OSType}}'` prints `linux` | The engine is in Linux-container mode. Switch Docker Desktop back to Windows containers before building or running this image. |
 | The build fails while downloading `node-v22.20.0-win-x64.zip` | The build host cannot reach `nodejs.org`. Fix the proxy/network, or pre-build `dist/` on the host and place it in the build context as a fallback. |
 | Health status stays `starting` for a long time | The Windows health check has a 90 s grace period; if it turns `unhealthy`, read `docker logs -f autoops-win`. |
+| Installing an extension module returns HTTP 500 and the log shows `WinError 3` (`SetFileInformationByHandle`) | An older image on a Windows named volume: `os.replace` cannot move the file onto the volume, so the install fails. The current image falls back to a copy or an in-place write in `store.replace_tree` and `_write_json_atomic`; rebuild the image to pick the fix. |
 
 ---
