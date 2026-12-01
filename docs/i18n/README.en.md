@@ -252,6 +252,72 @@ pwsh -File bastion-backend/packaging/build-local.ps1 -SkipFrontend -SmokeTest
 
 The result lands in `bastion-backend/build/dist/AutoOps-Bastion/`. `-Zip` also produces a zip named like the CI artifacts, and `-SmokeTest` starts the bundle once on port 5080 with the gateway disabled and calls `/api/health` (your running 5000/2222 services are untouched).
 
+## Docker deployment
+
+The repository ships two container images — this **Linux container** (`Dockerfile` plus
+`docker-compose.yml`) and a **Windows container** (`Dockerfile.windows`, next section) that keeps the
+Windows-only features. In the Linux image the web UI is compiled inside the image with Node 22
+(`node:22-bookworm-slim`), and the runtime is `python:3.13-slim-bookworm` with the built `dist/` copied in.
+It runs on Docker Desktop (WSL2 backend), Linux servers and NAS boxes, and the host needs neither Python nor
+Node.js. Check the engine first:
+
+```bash
+docker info --format '{{.OSType}}'      # should print: linux
+```
+
+Build from the repository root:
+
+```bash
+docker build -t autoops-bastion:latest .
+```
+
+Run it with a **named volume** — without the volume every new container starts empty and its data dies
+with the container:
+
+```bash
+docker run -d --name autoops -p 5000:5000 -p 2222:2222 -p 4489:4489 \
+  -v autoops-data:/app/data autoops-bastion:latest
+```
+
+`http://localhost:5000` serves the UI and the API; sign in as `admin` / `admin123` (the password change
+is forced on first login). **5000** is the web UI and REST API, **2222** the SSH gateway
+(`ssh -p 2222 <user>@<host>`), **4489** is reserved for the optional RDP gateway module. With Compose:
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+docker compose down            # keeps the volume; down -v also deletes it and the data
+```
+
+Everything — SQLite database, keys, recordings, installed modules — lives in `/app/data`, so backing up
+that volume backs up the whole installation. Note what this image cannot do: the Windows-only features
+(WinRM targets, the ComputerUse host agent and the Rust RDP gateway module, whose
+`bastion-rdp-gateway.exe` is a Windows binary) are not available, so port 4489 stays idle. SSH assets,
+command/file policies, the four audit trails, session replay and the web UI all work normally. The full
+chapter (prerequisites, environment variables, health checks, extension modules, upgrade, troubleshooting)
+is in [manual.en.md · Deploy with Docker (Linux containers)](manual.en.md#deploy-with-docker-linux-containers).
+
+## Docker deployment (Windows containers, full feature set)
+
+The Linux image cannot run WinRM targets, the ComputerUse host agent or the RDP gateway;
+`Dockerfile.windows` keeps them. It needs a Windows host with Windows containers enabled
+(`docker info --format '{{.OSType}}'` prints `windows`); on **Windows 11 client hosts** every build and
+run needs `--isolation=process`, because the default Hyper-V isolation fails with `Invalid Signature`.
+
+```powershell
+docker build --isolation=process -f Dockerfile.windows -t autoops-bastion:windows .   # + --build-arg BASE_REGISTRY=mcr.m.daocloud.io when mcr.microsoft.com is slow
+docker run -d --name autoops-win --isolation=process -p 5000:5000 -p 2222:2222 -p 4489:4489 -v autoops-data:C:\data autoops-bastion:windows
+docker compose -f docker-compose.windows.yml up -d --build
+```
+
+The build pulls one base image (`windows/servercore:ltsc2025`, about 5.6 GB) and fetches Node and Python from
+nodejs.org and python.org, so no Docker Hub image is needed; the finished image is about 6 GB.
+`--build-arg BASE_TAG=ltsc2022` is the fallback when `ltsc2025` does not match the host. Verified on
+Windows 11 25H2 with `--isolation=process`: `healthy` 25 seconds after `docker run`, login
+`admin`/`admin123`, the SSH gateway, module installs and the RDP gateway on 4489 all work. Data lives in
+`C:\data`; the full chapter is
+[manual.en.md · Deploy with Docker (Windows containers)](manual.en.md#deploy-with-docker-windows-containers).
+
 ## Usage
 
 **1) Open an audited terminal in the browser** — *Web terminal* → pick a host and account → *Connect*; every command and its output lands in the audit trail.
@@ -401,6 +467,7 @@ screenshot.
 | --- | --- | --- |
 | [tutorial.en.md](tutorial.en.md) | [图文教程](../%E5%9B%BE%E6%96%87%E6%95%99%E7%A8%8B.md) | Illustrated step-by-step walkthrough |
 | [manual.en.md](manual.en.md) | [使用手册](../%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C.md) | Field-by-field, page-by-page guide |
+| [manual.en.md · Deploy with Docker (Windows containers)](manual.en.md#deploy-with-docker-windows-containers) | [使用手册](../%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C.md) | The Windows-container image: WinRM assets, the ComputerUse host agent and the RDP gateway inside one container |
 | — | [审计与安全](../%E5%AE%A1%E8%AE%A1%E4%B8%8E%E5%AE%89%E5%85%A8.md) | Audit pipeline, hash chain, credential and key handling |
 | — | [需求对照](../%E9%9C%80%E6%B1%82%E5%AF%B9%E7%85%A7.md) | Requirements mapped to implementation and evidence |
 | — | [验证记录](../%E9%AA%8C%E8%AF%81%E8%AE%B0%E5%BD%95.md) | Gate and real-machine verification log, with screenshots |

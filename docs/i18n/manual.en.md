@@ -314,3 +314,508 @@ Windows-MCP's screenshots and UI automation only recognise "**the login session 
 - `pip install windows-mcp` straight to PyPI is very slow (about 18 minutes), and the wizard's default is the Tsinghua mirror.
 
 ---
+
+# Deploy with Docker (Linux containers)
+
+`Dockerfile` and `docker-compose.yml` run AutoOps as a single **Linux container**: the web UI, the Flask
+API and the SSH gateway in one process tree, all state in one volume. It runs on Docker Desktop (WSL2
+backend), a Linux server or a NAS box, and the host needs neither Python nor Node.js. This chapter is the
+container path only; the plain Linux and Windows installs are in [README.en.md](README.en.md).
+
+## Prerequisites
+
+- **Docker with the Linux container engine**: Docker Desktop with the WSL2 backend on Windows/macOS, or
+  Docker Engine on a Linux server, or the Docker app of a NAS.
+- The image is Debian-based: the build stage runs `node:22-bookworm-slim`, the runtime
+  `python:3.13-slim-bookworm`.
+- Ports **5000**, **2222** and **4489** free on the host.
+- No Python and no Node.js on the host — both live inside the image.
+- Network access from the build host to the npm registry and to PyPI; the build installs both.
+
+Check which container mode the engine is in:
+
+```bash
+docker info --format '{{.OSType}}'
+# linux   -> good
+# windows -> the engine is running Windows containers; see Troubleshooting
+```
+
+## What works and what does not in this image
+
+The image is Linux, so the parts of AutoOps that are Windows-only are not available in it. Be clear about
+that before choosing this deployment path:
+
+| Area | In this image |
+| --- | --- |
+| SSH assets, web terminal over SSH, SFTP file manager | Work normally |
+| Command policies, file policies, the four audit trails, session replay and recordings | Work normally |
+| Web UI, the users/roles/grants pages, the extension-module UI and its JS pages | Work normally |
+| WinRM targets (web terminal to a Windows host) | **Not available** — Windows-only integration, not packaged in the Linux image |
+| ComputerUse host agent (letting the AI drive a Windows desktop) | **Not available** — Windows-only integration, not packaged in the Linux image |
+| Rust RDP gateway module (`bastion-rdp-gateway.exe`) | **Not available** — that module is a Windows binary; port 4489 is reserved but stays idle |
+
+If you need WinRM, ComputerUse or the RDP gateway, run AutoOps from a native install instead (see
+[README.en.md](README.en.md)); everything else behaves the same in the container as it does there.
+
+## Build the image
+
+Run this **from the repository root** — the build context needs `Dockerfile`, `bastion-backend/`,
+`ant-design-pro/` and `docker/`:
+
+```bash
+docker build -t autoops-bastion:latest .
+```
+
+The build has two stages:
+
+| Stage | Base | What it does |
+| --- | --- | --- |
+| `frontend` | `node:22-bookworm-slim` | runs `npm ci` and `npm run build` for the web UI |
+| `runtime` | `python:3.13-slim-bookworm` | installs `bastion-backend/requirements.txt`, copies the backend, the built `dist/` and `docker/` |
+
+Node.js exists only in the first stage: the final image is Python 3.13 with the compiled UI at
+`/app/ant-design-pro/dist` and no Node.js at all.
+
+## Run the container
+
+```bash
+docker run -d --name autoops -p 5000:5000 -p 2222:2222 -p 4489:4489 \
+  -v autoops-data:/app/data autoops-bastion:latest
+```
+
+Each `-p host:container` publishes one port ([see Ports](#ports)); `-v` mounts the named volume
+`autoops-data` at `/app/data`, and Docker creates that volume on the first run if it does not exist.
+
+The entry point `/app/docker/entrypoint.sh` creates `/app/data/instance`, prints the web/API address, the
+health-check address, the gateway address and the data directory, then replaces itself with
+`python run.py --host 0.0.0.0 --port 5000 --gateway-host 0.0.0.0 --gateway-port 2222`. `BASTION_PORT` and
+`BASTION_GATEWAY_PORT` change the ports; `BASTION_CONTAINER_NO_GATEWAY=1` adds `--no-gateway`.
+
+## Run with Docker Compose
+
+`docker-compose.yml` wraps the same run command and adds `restart: unless-stopped`, the health check and
+`TZ=Asia/Shanghai`:
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+docker compose down
+```
+
+- `up -d --build` builds the image if needed, then starts the container in the background.
+- `down` stops and removes the container but **keeps** the `autoops-data` volume.
+- `down -v` also deletes the volume — database, keys, recordings and installed modules go with it.
+- The time zone is set with `TZ` in the image and in the compose file (`Asia/Shanghai`). Change it there,
+  or with `-e TZ=Europe/Berlin` on `docker run`, if your operators and audit logs are on another clock.
+
+## First login
+
+1. Open `http://localhost:5000`.
+2. Sign in as user `admin` with the password `admin123`.
+3. The UI forces a password change on that first login, so pick a new password before doing anything else.
+
+Locked yourself out? Reset the administrator password inside the container:
+
+```bash
+docker exec -w /app/bastion-backend -it autoops python run.py --reset-admin
+```
+
+## Ports
+
+| Port | Purpose |
+| --- | --- |
+| 5000 | Web UI and REST API; the health check is `GET /api/health` |
+| 2222 | SSH gateway — `ssh -p 2222 <user>@<host>`, signing in with a **bastion** account |
+| 4489 | Reserved for the optional RDP gateway module; idle in this image (see [above](#what-works-and-what-does-not-in-this-image)) |
+
+Publishing is controlled by `-p` (or the compose `ports:` list). The `EXPOSE` line in the image only
+documents the ports; it does not publish anything.
+
+## Data and backup
+
+Everything the container writes lives in the volume at `/app/data`:
+
+| Path | Contents |
+| --- | --- |
+| `instance/bastion.db` | SQLite database: users, hosts, assets, grants, policies, audit records |
+| `instance/secret.key`, `instance/fernet.key` | Session signing key and the key that encrypts asset credentials |
+| `instance/gateway_host_rsa.key` | SSH gateway host key |
+| `instance/` (rest) | Session recordings and the installed extension modules |
+
+**Backing up that volume is backing up the installation.** Stop the container and copy `/app/data` out of
+it:
+
+```bash
+docker stop autoops
+docker cp autoops:/app/data ./autoops-data-backup
+docker start autoops
+```
+
+Losing the volume is indistinguishable from deleting the installation: with no volume mounted, every new
+container starts from an empty `/app/data`, and **the data dies with the container** (`docker rm` takes the
+database, the keys and the recordings with it). Keep the volume, and keep a copy of it off the host. The
+key files matter most: copy a volume's database onto an installation with different keys and the stored
+asset credentials can never be decrypted again.
+
+## Environment variables
+
+The defaults inside the container:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BASTION_INSTANCE_DIR` | `/app/data/instance` | Data directory inside the volume |
+| `BASTION_HOST` / `BASTION_PORT` | `0.0.0.0` / `5000` | Web and API listen address and port |
+| `BASTION_GATEWAY_ENABLED` | `1` | Set to `0` to run without the SSH gateway |
+| `BASTION_GATEWAY_HOST` / `BASTION_GATEWAY_PORT` | `0.0.0.0` / `2222` | SSH gateway address and port |
+| `BASTION_SERVE_FRONTEND` / `BASTION_FRONTEND_DIST` | `1` / `/app/ant-design-pro/dist` | Serve the built UI from the image |
+| `TZ` | `Asia/Shanghai` | Time zone inside the container |
+| `AI_ENABLED` | empty (off) | Set to `1` to switch the AI assistant on |
+| `DEEPSEEK_API_KEY` | empty | Model credential; without it `/api/ai/chat` answers `400 AI_NOT_CONFIGURED` |
+| `AI_MODEL` | `deepseek-flash` | Model name |
+| `BASTION_ADMIN_USERNAME` / `BASTION_ADMIN_PASSWORD` | `admin` / `admin123` | Administrator created on first start — change it |
+
+Set them with `-e`, with an env file, or in compose:
+
+```bash
+# 1) on the command line
+docker run -d --name autoops -p 5000:5000 -p 2222:2222 -p 4489:4489 \
+  -v autoops-data:/app/data \
+  -e AI_ENABLED=1 -e DEEPSEEK_API_KEY=sk-... \
+  autoops-bastion:latest
+
+# 2) from a file: copy bastion-backend/.env.example to .env, uncomment the lines you need
+docker run -d --name autoops --env-file .env -p 5000:5000 -p 2222:2222 -p 4489:4489 \
+  -v autoops-data:/app/data autoops-bastion:latest
+```
+
+…or 3) the `environment:` block of `docker-compose.yml` (the AI values are there, commented out).
+
+- **Leave the secrets empty and they generate themselves**: `BASTION_SECRET_KEY`, `BASTION_JWT_SECRET`
+  and `BASTION_FERNET_KEY` are written into the volume on the first start. Changing them later
+  invalidates existing logins and makes stored asset credentials undecryptable.
+- **Never commit `.env`**: it is git-ignored, and `.dockerignore` also keeps `bastion-backend/.env` out of
+  the build context, so it never reaches the image.
+- Precedence is the same as outside a container: real environment variables (that is, `-e` / `--env-file` /
+  compose) beat the built-in defaults.
+
+## Health check and logs
+
+```bash
+docker inspect --format '{{.State.Health.Status}}' autoops
+docker logs -f autoops
+curl -fsS http://localhost:5000/api/health
+# Windows PowerShell 5.1: curl is an alias of Invoke-WebRequest, so use curl.exe -fsS ...
+```
+
+- The health check is a small Python one-liner (no curl inside the image): it calls
+  `http://127.0.0.1:5000/api/health` every 30 s with a 10 s timeout, after a 60 s start-up grace period,
+  and gives up after 3 consecutive failures.
+- On a fresh volume the status is `starting` for a while: the first start creates the database, the tables
+  and the three keys. `healthy` means the API really answered `200`; `unhealthy` means it did not for the
+  last three checks.
+
+## Extension modules
+
+The image ships **no** extension modules (`*.mod.ops_ext` is excluded from the build context). Upload them
+from the repository root under *System settings → Extension modules*:
+
+| File | What it adds |
+| --- | --- |
+| `hello-bastion-1.1.1.mod.ops_ext` | The small demo module |
+| `js-demo-1.0.1.mod.ops_ext` | The JavaScript demo module |
+| `rdp-gateway-1.2.2.mod.ops_ext` | The RDP gateway — uploads and shows its pages, but its Windows binary cannot run here, so port 4489 stays idle |
+
+Uploaded modules are stored in the data volume, so they survive container restarts and upgrades.
+
+## Upgrade
+
+```bash
+docker compose build --pull && docker compose up -d
+```
+
+- `build --pull` fetches the newer base images and rebuilds the image; `up -d` recreates the container on
+  the new image.
+- The `autoops-data` volume is not touched — it is mounted again into the new container. Back it up before
+  a major upgrade anyway ([Data and backup](#data-and-backup)).
+- There is no separate migration step: the backend upgrades its database in place when the container
+  starts, so the volume can move straight from the old image to the new one.
+- With plain `docker run` rather than compose: build the new `autoops-bastion:latest`, then
+  `docker rm -f autoops` and run the same `docker run` command again with the same
+  `-v autoops-data:/app/data`.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `docker info --format '{{.OSType}}'` prints `windows` | The engine is in Windows-container mode and cannot run this image. Switch Docker Desktop back to Linux containers (tray icon), or use a Linux Docker engine. `linux` is the expected value. |
+| `docker run` reports that port 5000 is already allocated | Another service is on 5000. Publish a different host port, `-p 5001:5000`, and open `http://localhost:5001`. The container port stays 5000. |
+| The build stalls inside `npm ci` | The build has no working route to the npm registry. Fix the proxy/network for the build first; as a **fallback only**, build `dist/` on the host and put it into the build context instead of relying on the in-image build. |
+| The web page answers but the AI assistant returns `400 AI_NOT_CONFIGURED` | `DEEPSEEK_API_KEY` is empty. Set it (and `AI_ENABLED=1`) and recreate the container. |
+| Audit timestamps are hours off | Set the time zone: `-e TZ=Asia/Shanghai` on `docker run`, or `TZ` in `docker-compose.yml`, then recreate the container. |
+| `mstsc`/RDP against port 4489 fails | Expected in this image: the RDP gateway module ships a Windows binary and cannot run in the Linux container. Use a native install for it. |
+| A recreated container "lost everything" | It was started without the `-v autoops-data:/app/data` mount, or with a different volume name. Recreate it with the original volume before writing anything into the empty one. |
+
+---
+
+# Deploy with Docker (Windows containers)
+
+`Dockerfile.windows` and `docker-compose.windows.yml` run the same AutoOps in a **Windows container**. The
+image is built from a single Windows base image, `windows/servercore:ltsc2025`: a `frontend` stage downloads
+the Node 22 zip and compiles the web UI there, and the runtime stage of the same base installs Python 3.13.9
+from the official python.org installer together with `bastion-backend/requirements.txt`. Only the Windows
+base image comes from a registry; Node and Python come from nodejs.org and python.org, so Docker Hub is not
+required.
+
+Choose this variant when you need the Windows-only features: WinRM assets, the ComputerUse host agent and
+the RDP gateway executable. SSH assets, policies, the audit trails, session replay and the web UI behave
+exactly as they do in the Linux image; the cost is a larger image and a slower build.
+
+Verified on Windows 11 25H2 with Docker Desktop 4.99 and process isolation: `docker run --isolation=process
+-p 5000:5000 -p 2222:2222 -p 4489:4489 -v <volume>:C:\data` reports `healthy` after **25 seconds**;
+`/api/health` answers `200`, `admin`/`admin123` signs in, the SSH gateway answers `SSH-2.0-BastionGW_1.0` on
+2222, extension-module installs succeed (`rdp-gateway-1.2.2` included) and the RDP gateway module serves port
+4489.
+
+## Prerequisites
+
+- **A Windows host running Windows containers.** Enable the `Containers` and `Microsoft-Hyper-V` features
+  from an elevated PowerShell and reboot:
+
+  ```powershell
+  Enable-WindowsOptionalFeature -Online -FeatureName Containers,Microsoft-Hyper-V -All
+  docker info --format '{{.OSType}}'    # must print: windows
+  ```
+
+- **Windows 11 client hosts must use process isolation.** The default Hyper-V isolation fails with
+  `hcs::CreateComputeSystem ...: Invalid Signature.`, so every build and run below passes
+  `--isolation=process`, and `docker-compose.windows.yml` sets `isolation: process`.
+- **Base tag versus host build.** The image is built on `ltsc2025`; it runs on a host of the same or a
+  newer build. An older host needs `--build-arg BASE_TAG=ltsc2022`.
+- **Disk and network.** One base image is pulled, `windows/servercore:ltsc2025`, about **5.6 GB**; the
+  finished image is about **6 GB**. Node and Python are downloaded from nodejs.org and python.org during the
+  build, so Docker Hub is not required. The pull needs a stable connection: on a thin link it is slow
+  (measured on the test host, about 30 KB/s direct against about 9 MB/s through a proxy).
+- No Python and no Node.js on the host: both live inside the image.
+
+Smoke-test the engine before starting the long build:
+
+```powershell
+docker run --rm --isolation=process mcr.m.daocloud.io/windows/nanoserver:ltsc2025 cmd /c "echo hello"
+```
+
+## What this image adds over the Linux image
+
+| Area | Linux image | Windows image |
+| --- | --- | --- |
+| WinRM targets (web terminal to a Windows host) | Not available | Works |
+| ComputerUse host agent (the AI drives a Windows desktop) | Not available | Works |
+| Rust RDP gateway module (`bastion-rdp-gateway.exe`) | Not available; port 4489 idle | Runs; port 4489 serves RDP |
+| SSH assets, web terminal over SSH, SFTP, policies, the four audit trails, session replay | Work | Work |
+| Web UI, module UI and JS pages, AI assistant | Work | Work |
+| Image size | Debian slim (`python:3.13-slim-bookworm`) | one `windows/servercore` pull (~5.6 GB), ~6 GB finished image; Node and Python from nodejs.org / python.org, no Docker Hub image |
+
+## Build the image
+
+Run this **from the repository root** — the build context needs `Dockerfile.windows`,
+`bastion-backend/`, `ant-design-pro/` and `docker/`:
+
+```powershell
+docker build --isolation=process -f Dockerfile.windows -t autoops-bastion:windows .
+
+# mcr.microsoft.com slow or unreachable (common in China): mirror the Windows base image
+docker build --isolation=process -f Dockerfile.windows -t autoops-bastion:windows `
+  --build-arg BASE_REGISTRY=mcr.m.daocloud.io
+
+# older host build than ltsc2025
+docker build --isolation=process -f Dockerfile.windows -t autoops-bastion:windows `
+  --build-arg BASE_TAG=ltsc2022
+```
+
+The build has two stages on the same base image — Python is installed from the official python.org
+installer rather than a separate Python base image, which keeps the result roughly 4 GB smaller and avoids a
+Docker Hub pull:
+
+| Stage | Base | What it does |
+| --- | --- | --- |
+| `frontend` | `${BASE_REGISTRY}/windows/servercore:${BASE_TAG}` | downloads the Node 22 zip (`NODE_VERSION=22.20.0`, Node ships no Windows container image any more) and builds the web UI with `npm ci` and `npm run build` |
+| `runtime` | the same `${BASE_REGISTRY}/windows/servercore:${BASE_TAG}` | installs Python 3.13.9 from the python.org installer (`PYTHON_VERSION`), installs `bastion-backend/requirements.txt`, copies the backend, the built `dist/` and `docker/`, creates `C:\data\instance` |
+
+Build arguments:
+
+| Argument | Default | Use it to |
+| --- | --- | --- |
+| `BASE_TAG` | `ltsc2025` | match an older host build (`ltsc2022`) |
+| `BASE_REGISTRY` | `mcr.microsoft.com` | pull the Windows base image from a mirror |
+| `PYTHON_VERSION` | `3.13.9` | install another Python 3.13.x release |
+| `NODE_VERSION` | `22.20.0` | pin another Node 22 release for the UI build |
+
+## Run the container
+
+```powershell
+docker run -d --name autoops-win --isolation=process `
+  -p 5000:5000 -p 2222:2222 -p 4489:4489 `
+  -v autoops-data:C:\data autoops-bastion:windows
+```
+
+The entry point `C:\app\docker\entrypoint.ps1` creates `C:\data\instance`, prints the web/API address, the
+health-check address, the gateway address, the data directory and the Python version, then runs
+`python run.py --host 0.0.0.0 --port 5000 --gateway-host 0.0.0.0 --gateway-port 2222`.
+`BASTION_PORT` and `BASTION_GATEWAY_PORT` change the ports, `BASTION_LOG_LEVEL` sets the log level, and
+`BASTION_CONTAINER_NO_GATEWAY=1` adds `--no-gateway`.
+
+## Run with Docker Compose
+
+`docker-compose.windows.yml` wraps the same run command and adds `isolation: process`,
+`restart: unless-stopped`, the health check and `TZ=Asia/Shanghai`:
+
+```powershell
+docker compose -f docker-compose.windows.yml up -d --build
+docker compose -f docker-compose.windows.yml logs -f
+docker compose -f docker-compose.windows.yml down
+```
+
+- `up -d --build` builds `Dockerfile.windows` if needed, then starts the container
+  `autoops-bastion-windows` in the background.
+- `down` stops and removes the container but **keeps** the `autoops-data` volume; `down -v` deletes the
+  volume and the data with it.
+- The compose file already sets `isolation: process`, so it works on a Windows 11 client host as it is.
+
+## First login
+
+1. Open `http://localhost:5000`.
+2. Sign in as user `admin` with the password `admin123`.
+3. The UI forces a password change on that first login.
+
+Locked yourself out? Reset the administrator password inside the container:
+
+```powershell
+docker exec -it autoops-win powershell -NoProfile -Command "Set-Location C:\app\bastion-backend; python run.py --reset-admin"
+```
+
+## Ports
+
+| Port | Purpose |
+| --- | --- |
+| 5000 | Web UI and REST API; the health check is `GET /api/health` |
+| 2222 | SSH gateway — `ssh -p 2222 <user>@<host>` |
+| 4489 | RDP gateway module — usable in this image, unlike the Linux one (see [Using the RDP gateway module](#using-the-rdp-gateway-module)) |
+
+Publishing is controlled by `-p` (or the compose `ports:` list); `EXPOSE` in the image only documents the
+ports.
+
+## Data and backup
+
+Everything writable lives in the volume at `C:\data`:
+
+| Path | Contents |
+| --- | --- |
+| `instance\bastion.db` | SQLite database: users, hosts, assets, grants, policies, audit records |
+| `instance\secret.key`, `instance\fernet.key` | Session signing key and the key that encrypts asset credentials |
+| `instance\gateway_host_rsa.key` | SSH gateway host key |
+| `instance\` (rest) | Session recordings and the installed extension modules |
+
+Back up the volume with `docker cp` while the container is stopped:
+
+```powershell
+docker stop autoops-win
+docker cp autoops-win:C:\data .\autoops-data-backup
+docker start autoops-win
+```
+
+As in the Linux image, **the data dies with the container** when no volume is mounted: a container started
+without `-v autoops-data:C:\data` begins with an empty `C:\data`, and `docker rm` takes the database, the
+keys and the recordings with it. Keep the volume, and keep a copy of it off the host; the key files matter
+most, because a database copied onto different keys leaves the stored asset credentials undecryptable.
+
+## Environment variables
+
+The defaults inside the container:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BASTION_INSTANCE_DIR` | `C:\data\instance` | Data directory inside the volume |
+| `BASTION_HOST` / `BASTION_PORT` | `0.0.0.0` / `5000` | Web and API listen address and port |
+| `BASTION_GATEWAY_ENABLED` | `1` | Set to `0` to turn the SSH gateway off |
+| `BASTION_GATEWAY_HOST` / `BASTION_GATEWAY_PORT` | `0.0.0.0` / `2222` | SSH gateway address and port |
+| `BASTION_SERVE_FRONTEND` / `BASTION_FRONTEND_DIST` | `1` / `C:\app\ant-design-pro\dist` | Serve the built UI from the image |
+| `BASTION_CONTAINER_NO_GATEWAY` | empty | `1` starts with `--no-gateway` |
+| `BASTION_LOG_LEVEL` | empty | Passed on as `--log-level` |
+| `TZ` | `Asia/Shanghai` | Time zone inside the container |
+| `AI_ENABLED` | empty (off) | Set to `1` to switch the AI assistant on |
+| `DEEPSEEK_API_KEY` | empty | Model credential; without it `/api/ai/chat` answers `400 AI_NOT_CONFIGURED` |
+| `AI_MODEL` | `deepseek-flash` | Model name |
+| `BASTION_ADMIN_USERNAME` / `BASTION_ADMIN_PASSWORD` | `admin` / `admin123` | Administrator created on first start |
+
+Set them with `-e`, with `--env-file .env` (copy `bastion-backend\.env.example` and uncomment what you
+need), or in the `environment:` block of `docker-compose.windows.yml`, where the AI values are already
+present but commented out.
+
+- **Leave the secrets empty and they generate themselves**: `BASTION_SECRET_KEY`, `BASTION_JWT_SECRET`
+  and `BASTION_FERNET_KEY` are written into the volume on the first start. Changing them later invalidates
+  existing logins and makes the stored asset credentials undecryptable.
+- **Never commit `.env`**: it is git-ignored, and `.dockerignore` keeps `bastion-backend/.env` out of the
+  build context, so it never reaches the image.
+
+## Health check and logs
+
+```powershell
+docker inspect --format '{{.State.Health.Status}}' autoops-win
+docker logs -f autoops-win
+curl.exe -fsS http://localhost:5000/api/health
+```
+
+- The health check is PowerShell (`Invoke-WebRequest` against `http://127.0.0.1:5000/api/health`) every
+  30 s with a 10 s timeout, a **90 s** start-up grace period and 3 retries. The longer grace period covers
+  the slower first start of the Windows image.
+- `starting` on a fresh volume is normal: the first start creates the database, the tables and the three
+  keys. `healthy` means the API answered `200`. On the verified host the container went from `docker run` to
+  `healthy` in about **25 seconds**.
+
+## Using the RDP gateway module
+
+This is the image where the RDP gateway makes sense — the module ships a Windows executable that the Linux
+image cannot run.
+
+1. Upload `rdp-gateway-1.2.2.mod.ops_ext` from the repository root under *System settings → Extension
+   modules*. The image ships no module.
+2. The installed module runs `bin\bastion-rdp-gateway.exe` inside the container and listens on **4489**;
+   both the `docker run` example and `docker-compose.windows.yml` publish that port. If you changed the
+   host port, point the client at the one you published.
+3. Connect the RDP client to `localhost:4489` (or `<host>:4489`) and pick the target machine in the RDP
+   gateway page; the connection is audited like any other session.
+
+If port 4489 is reachable but no RDP server answers, check that the module is installed and enabled — the
+port is published by the container whether or not the module is running.
+
+This was verified on the Windows 11 25H2 test host: the installed `rdp-gateway-1.2.2` module starts
+`bastion-rdp-gateway.exe` inside the container and port 4489 is reachable from the host.
+
+## Upgrade
+
+```powershell
+docker compose -f docker-compose.windows.yml build --pull && docker compose -f docker-compose.windows.yml up -d
+```
+
+- `build --pull` refetches the Windows base image and rebuilds; `up -d` recreates the container on the new
+  image.
+- The `autoops-data` volume is not touched. Back it up before a major upgrade ([Data and
+  backup](#data-and-backup)).
+- There is no separate migration step: the backend upgrades its database in place at start-up.
+- With plain `docker run` instead of compose: rebuild `autoops-bastion:windows`, then `docker rm -f
+  autoops-win` and repeat the same `docker run` command with the same `-v autoops-data:C:\data`.
+- If the new base tag no longer matches the host, rebuild with `--build-arg BASE_TAG=ltsc2022` as before.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `hcs::CreateComputeSystem ...: Invalid Signature.` | The default Hyper-V isolation on a Windows 11 client host. Add `--isolation=process` to `docker build` and `docker run`; compose needs `isolation: process` (it is already set in `docker-compose.windows.yml`). |
+| The first pull crawls or times out on `mcr.microsoft.com` | Mirror the base image: `--build-arg BASE_REGISTRY=mcr.m.daocloud.io`. Node and Python come from nodejs.org and python.org, so they are unaffected; if those hosts are slow as well, fix the proxy/network. |
+| The container fails to start with a version-mismatch error | The base image tag is newer than the host build. Rebuild with `--build-arg BASE_TAG=ltsc2022` and run that image; `docker version` shows the host build. |
+| `docker run` reports that port 5000 (or 2222, 4489) is already allocated | Publish another host port, `-p 5001:5000`, and open `http://localhost:5001`; the container port does not change. |
+| `docker info --format '{{.OSType}}'` prints `linux` | The engine is in Linux-container mode. Switch Docker Desktop back to Windows containers before building or running this image. |
+| The build fails while downloading `node-v22.20.0-win-x64.zip` | The build host cannot reach `nodejs.org`. Fix the proxy/network, or pre-build `dist/` on the host and place it in the build context as a fallback. |
+| Health status stays `starting` for a long time | The Windows health check has a 90 s grace period; if it turns `unhealthy`, read `docker logs -f autoops-win`. |
+| Installing an extension module returns HTTP 500 and the log shows `WinError 3` (`SetFileInformationByHandle`) | An older image on a Windows named volume: `os.replace` cannot move the file onto the volume, so the install fails. The current image falls back to a copy or an in-place write in `store.replace_tree` and `_write_json_atomic`; rebuild the image to pick the fix. |
+
+---
